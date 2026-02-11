@@ -16,24 +16,28 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 from multiprocessing import cpu_count, freeze_support
+import ollama
 from dataclasses import dataclass, field
 from typing import Tuple, Callable
 import json
 from tqdm import tqdm
 from contextlib import contextmanager
 import random
-import re
+import math
 import json
 import logging
+from formatting import recover_json, align_columns, align_categorical_vals, validate_output, format_constraints, get_ollama_schema
 
 METADATA = "../archive/metadata.json"
-CORES = max(cpu_count() - 16, 1)
+CORES = max(cpu_count() - 12, 4)
 MAXPOP = CORES * 2
 CROSSOVER = 10
 MAXGEN = 10
-STARTINGSIZE = 200
+STARTINGSIZE = 100
+MUTATIONSIZE = 50
 BATCHSIZE = 10
 MAXITERATIONS = STARTINGSIZE / 2
+BASETEMP = 0.6
 
 
 def ratio(val1, val2, smooth = 0) -> float:
@@ -82,6 +86,17 @@ a. May also try implementing a mutation that regenerates data if all possible in
 a. could provide a module that accepts as many models as the user provides, then uses each of them to create distinct individuals
 b. will create a patchwork dataset that theoretically takes the best from each model
 
+AFTER V1:
+results: multiple model implementation is running on tabular data, scoring is purely based on averages, and converges to identical datasets
+of the original top result or only slight combination
+1. small models rarely produce rows with correct column correlations, limited row-wise crossover rarely improves data
+2. mutation with same weak models appears to have no beneficial results when randomly swapping rows
+
+plans:
+1. move from average to custom weights (0.8 is good, diminishing returns as score increases) or simply require a minimum
+2. crossover must be more robust, cannot limit to 10 per generation (maybe minimum cross -> 1/2 population)
+3. purposeful evaluation on a row per row basis (not sure about this one)
+
 initial_placeholder: will be going with truncation selection + uniform mating to preserve diversity
 """
 
@@ -95,7 +110,7 @@ def synEval_call(synthetic: pd.DataFrame, original: pd.DataFrame, metadata: dict
         """
         # NEED BOTH METADATA AND ORIGINAL DATA (currently class attributes)
         try:
-            from run import SynEval
+            from SynEval.run import SynEval
             metric = SynEval(synthetic, original, metadata)
             input_columns = metadata["utility"].get("input_columns", [])
             output_columns = metadata["utility"].get("output_columns", [])
@@ -121,13 +136,42 @@ def synEval_call(synthetic: pd.DataFrame, original: pd.DataFrame, metadata: dict
             print(f"!!! WORKER ERROR: {e}", flush=True)
             return {}
 
+def is_thinking_model(model_name: str) -> bool:
+        """
+        Detects if a model is a 'Reasoning/Thinking' model.
+        Checks model name conventions and Ollama metadata.
+        """
+        # 1. Name Check (Fast)
+        name_lower = model_name.lower()
+        keywords = ['r1', 'deepseek-r1', 'cot', 'reasoning', 'thinking', 'gpt-oss']
+        if any(k in name_lower for k in keywords):
+            print(f"tagged {model_name} as thinking")
+            return True
+
+        # 2. Metadata Check (Slower, requires API call)
+        try:
+            info = ollama.show(model_name)
+            # Check for <think> in the template
+            if '<think>' in info.get('template', ''):
+                print(f"tagged {model_name} as thinking")
+                return True
+            # Check family
+            if 'deepseek-r1' in info.get('details', {}).get('family', ''):
+                print(f"tagged {model_name} as thinking")
+                return True
+        except:
+            pass
+            
+        print(f"tagged {model_name} as non-thinking")
+        return False
 
 @dataclass
 class GASE():
     # model: function
     original: pd.DataFrame
     metadata: dict
-    models: Tuple[Callable, ...] = field(default_factory=tuple)
+    models: Tuple[str, ...] = field(default_factory=tuple)
+    functions: Tuple[Callable, ...] = field(default_factory=tuple)
     data: Tuple[pd.DataFrame, ...] = field(default_factory=tuple)
     starting_pop: int = 20
     starting_size: int = STARTINGSIZE
@@ -136,16 +180,27 @@ class GASE():
     population: np.ndarray = field(init=False)
 
     def __post_init__(self):
-        # placeholder code for now
+        # ollama model stuff
+        self.json_schema: dict = get_ollama_schema(self.metadata)
+        self.constraints = format_constraints(self.metadata)
         initial = []
-        for i, func in enumerate(self.models):
+        for i, func in enumerate(self.functions):
             try:
                 if callable(func):
-                     initial.append(self.generate_member(func))
+                     initial.append(self.generate_member_from_func(func))
                 else:
                     print(f"noncallable function {i} passed, skipping")
             except Exception as e:
                 print(f"failure in function {i} execution, error: {e}, skipping")
+        for model in self.models:
+            try:
+                print(f"loading {model}")
+                format = self.json_schema
+                if is_thinking_model(model):
+                    format = None
+                initial.append(self.generate_member_from_model(model=model, format=format, rows=self.starting_size))
+            except Exception as e:
+                print(f"failure in model {model} execution, error: {e}, skipping")
         initial += self.data
         self.population = np.empty(len(initial), dtype=object)
         self.population[:] = initial
@@ -166,21 +221,53 @@ class GASE():
         else:
             rows = []
 
-        print("check")
+        try:
+            if not rows:
+                return pd.DataFrame(columns=columns)
 
-        if not rows:
+            # 5. ALIGNMENT
+            new_df = pd.DataFrame(rows)
+        except Exception as e:
+            print(f"failure at conversion to dataframe {e}, skipping")
             return pd.DataFrame(columns=columns)
-
-        # 5. ALIGNMENT
-        new_df = pd.DataFrame(rows)
         new_df = align_columns(new_df, columns)
-        new_df = allign_categorical_vals(new_df, self.metadata)
+        new_df = align_categorical_vals(new_df, self.metadata)
 
 
         # 6. VALIDATION
         return validate_output(new_df, self.metadata)
     
-    def generate_member(self, model: Callable) -> pd.DataFrame:
+    def generate_member_from_model(self, model: str, format: dict = None, rows: int = STARTINGSIZE, temperature: float = BASETEMP) -> pd.DataFrame:
+        """generates specified length dataset from provided ollama model (must be pulled locally)
+
+        Args:
+            model (_type_): _description_
+
+        Returns:
+            pd.DataFrame: _description_
+        """
+    
+        df_list = []
+        total_rows = 0
+        iterations = 0
+        while (total_rows < rows and iterations < MAXITERATIONS):
+            df = self.process_llm_output(self.generate_synthetic_data_local(model=model, format=format))
+            total_rows += len(df)
+            iterations += 1
+            df_list.append(df)
+            print("rows remaining:", rows - total_rows)
+        df = pd.concat(df_list, ignore_index=True)
+        
+        # unload model from vram
+        try:
+            ollama.generate(model=model, prompt="", keep_alive=0)
+            print("Ollama model unloaded from VRAM.")
+        except:
+            pass
+
+        return df
+    
+    def generate_member_from_func(self, model: Callable) -> pd.DataFrame:
         """generates specified length dataset from provided model function
 
         Args:
@@ -189,8 +276,6 @@ class GASE():
         Returns:
             pd.DataFrame: _description_
         """
-
-        import ollama
     
         df_list = []
         total_rows = 0
@@ -203,12 +288,12 @@ class GASE():
             print("rows remaining:", self.starting_size - total_rows)
         df = pd.concat(df_list, ignore_index=True)
         
-        # PLACEHOLDER CODE!! IDEALLY NEVER NEED THIS FOR CALLABLES, ONLY MODEL STR ARGUMENTS
-        try:
-            ollama.generate(model="phi3", prompt="", keep_alive=0)
-            print("Ollama model unloaded from VRAM.")
-        except:
-            pass
+        # POSSIBLY NEED TO UNLOAD API SERVER STILL
+        # try:
+        #     ollama.generate(model="phi3", prompt="", keep_alive=0)
+        #     print("Ollama model unloaded from VRAM.")
+        # except:
+        #     pass
 
         return df
         
@@ -226,7 +311,7 @@ class GASE():
         for generation in range(self.max_generations):
             self.crossover(CROSSOVER)
             score = self.parallel_fitness(max_pop=MAXPOP) # returns scores to be used in logging
-            # self.mutation(score)
+            self.mutation()
 
             print("Generation:", generation, "completed")
             print("Average population fitness:", np.mean(score), "Top population fitness:", np.max(score))
@@ -242,7 +327,7 @@ class GASE():
         followed by culling of population based on scores
         """
 
-        from privacy import SequentialTextEvaluator
+        from SynEval.privacy import SequentialTextEvaluator
 
         if not hasattr(self, 'text_evaluator'):
             print("Loading Sequential Models (Main Process)...")
@@ -259,9 +344,8 @@ class GASE():
         scoreDicts = [result for result in tqdm(job_generator, total=len(self.population), desc="Syneval Processes")]
 
         print("Beginning Sequential step:")
-        for (results, synthetic) in zip(scoreDicts, self.population):
+        for (results, synthetic) in tqdm(zip(scoreDicts, self.population), total=len(scoreDicts), desc="sequential step"):
             output = self.text_evaluator.evaluate_synthetic(synthetic)
-            print(output)
             results.update(output)
 
         score = np.array([self.synEval_score(scores) for scores in scoreDicts], dtype=float)
@@ -281,6 +365,8 @@ class GASE():
         # fidelity
         fidelity_diagnostic = scoreDict["fidelity"].get("diagnostic", {}).get("Overall", {}).get("score", 0)
         fidelity_quality = scoreDict["fidelity"].get("quality", {}).get("Overall", {}).get("score", 0)
+        if math.isnan(fidelity_quality):
+            fidelity_quality = 0
 
         # text metrics
         fidelity_text = scoreDict["fidelity"].get("text", {})
@@ -311,8 +397,10 @@ class GASE():
                 fidelityText_sentiment_std += ratio(dict.get("sentiment_analysis", {}).get("original_std", 0), dict.get("sentiment_analysis", {}).get("synthetic_std", 0))
             
             fidelity_text_mean = (fidelityText_len_mean + fidelityText_len_std + fidelityText_count_mean + fidelityText_count_std + fidelityText_sentiment_mean + fidelityText_sentiment_std) / (6 * len(keys))
+        
+        text_weight = min(text_ratio * 0.7, 0.5)
 
-        fidelity_final = text_ratio * fidelity_text_mean + (1 - text_ratio) * ((fidelity_diagnostic + fidelity_quality) / 2)
+        fidelity_final = text_weight * fidelity_text_mean + (1 - text_weight) * ((fidelity_diagnostic + fidelity_quality) / 2)
 
         # diversity
         # tabular_diversity = results_dict["diversity"].get("tabular_diversity", {})
@@ -371,7 +459,7 @@ class GASE():
 
             privacy_text_mean = (privacy_NER + privacy_nom + privacy_style) / 3
 
-        privacy_final = text_ratio * privacy_text_mean + (1 - text_ratio) * (1 - privacy_matches) * (((1 - privacy_mia_auc) + (1 - privacy_anon_inf)) / 2)
+        privacy_final = text_weight * privacy_text_mean + (1 - text_weight) * (1 - privacy_matches) * (((1 - privacy_mia_auc) + (1 - privacy_anon_inf)) / 2)
 
 
         return (fidelity_final + utility_final + privacy_final) / 3
@@ -441,7 +529,7 @@ class GASE():
 
         return
     
-    def mutation(self, scores):
+    def mutation(self):
         """TODO
         Plan is to retrigger the llms used for initial population with some novel version of original data,
         then randomly replace rows
@@ -449,251 +537,95 @@ class GASE():
 
         if np.random.rand() < 0.2:
             print("triggering mutation event:")
-            new_rows: pd.DataFrame = (self.models[np.random.randint(0, len(self.models))])(self.original)
+            # 1. PRE-FLIGHT: Clear VRAM so Ollama can fit
+            import torch
+            import gc
+            if hasattr(self, 'text_evaluator'):
+                del self.text_evaluator
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+                gc.collect()
+            random_model = self.models[np.random.randint(0, len(self.models))]
+            format = self.json_schema
+            if is_thinking_model(random_model):
+                format = None
+            new_rows: pd.DataFrame = self.generate_member_from_model(random_model, format=format, rows=MUTATIONSIZE, temperature=0.9)
             indices = np.random.randint(0, len(self.population), size=len(new_rows))
             for i in range(len(new_rows)):
                 target_df = self.population[indices[i]]
                 row_idx = np.random.randint(0, len(target_df))
-                target_df.values[row_idx] = new_rows[i]
-
-        return
-
-
-def format_constraints(metadata_json):
-    """
-    Converts the metadata JSON into a strict text schema for the LLM.
-    """
-    constraints = []
+                target_df.iloc[row_idx] = new_rows.iloc[i]
     
-    for col_name, info in metadata_json['columns'].items():
-        # Handle Categorical Columns (The most important part!)
-        if info['sdtype'] == 'categorical' and 'values' in info:
-            # Join options with pipes or commas
-            options = ", ".join([str(v) for v in info['values']])
-            constraints.append(f"- Column '{col_name}' allowed values: [{options}]")
-            
-        # Handle Numerical Columns
-        elif info['sdtype'] == 'numerical':
-            constraints.append(f"- Column '{col_name}' must be type {info['ntype']}.")
-            
-    return "\n".join(constraints)
+    def generate_synthetic_data_local(
+        self, 
+        num_rows: int = BATCHSIZE,
+        model: str = "phi3",
+        format: dict = None,
+        temperature: float = BASETEMP
+    ) -> pd.DataFrame:
 
+        # import torch
+        # import gc
 
-def align_columns(synthetic_df: pd.DataFrame, original_columns: list) -> pd.DataFrame:
-    """
-    Renames and aligns columns. 
-    Coalesces split columns (e.g. 'hours-per-week' and 'hours_per_week').
-    """
-    def get_fingerprint(col_name):
-        return re.sub(r'[^a-z0-9]', '', str(col_name).lower())
+        columns = list(self.original.columns)
+        # 1. Get a Better Sample (Randomize it)
+        # Don't just take head(3). Take 3 random rows so the model sees variety.
+        sample_rows = 15
+        sample_csv = self.original.sample(sample_rows).to_string(index=False)
+        row_tokens = len(sample_csv) / sample_rows
+        ctx = 8192
+        if format:
+            ctx /= 2
 
-    # Create the result container
-    aligned_df = pd.DataFrame(index=synthetic_df.index)
-    
-    for target_col in original_columns:
-        target_fp = get_fingerprint(target_col)
+        # Get strict data types to allow model to understand constraints
         
-        # Find all columns in the synthetic data that match this fingerprint
-        matching_cols = [
-            col for col in synthetic_df.columns 
-            if get_fingerprint(col) == target_fp
-        ]
-        
-        if not matching_cols:
-            aligned_df[target_col] = None
-        elif len(matching_cols) == 1:
-            aligned_df[target_col] = synthetic_df[matching_cols[0]]
-        else:
-            # Merge split columns
-            # 'bfill' ensures if col A is NaN but col B has data, we keep data.
-            # We explicitly infer objects to prevent type errors during fill
-            combined = synthetic_df[matching_cols].bfill(axis=1).iloc[:, 0]
-            aligned_df[target_col] = combined
 
-    return aligned_df
+        system_prompt = f"""
+        You are a synthetic data generator.
+        Generate rows of data that strictly follow the schema rules below.
 
+        STRICT SCHEMA RULES (You MUST follow these):
+        {self.constraints}
 
-def recover_json(raw_content):
-    """
-    attempts to find useable json formatting in proper and improper llm output
-    outputs dictionary if json found
-    """
-    try:
-        return json.loads(raw_content)
-    except json.JSONDecodeError:
-        print("JSON ERROR")
-        print(raw_content)
-        matches = re.findall(r'\{[^{}]*\}', raw_content)
-        if matches:
-            fixed_json = f'{{"rows": [{",".join(matches)}]}}'
-            try:
-                return json.loads(fixed_json)
-            except:
-                print("JSON STILL BROKEN AFTER REPAIR")
-                return {} # Failed repair
-        else:
-            print("NO JSON MATCHES")
-            return {}
+        FORMATTING RULES:
+        1. Output valid JSON only: {{ "rows": [...] }}
+        2. Do NOT output markdown blocks or conversational text.
+        3. No Nulls or NaNs.
+        """
 
+        prompt = f"""
+        Analyze the following Reference Data samples to understand the value distributions, numerical ranges, and column correlations.
 
-def allign_categorical_vals(df: pd.DataFrame, metadata_json: dict) -> pd.DataFrame:
-    """
-    Attempts to map fuzzy values back to the allowed metadata list.
-    Example: Maps 'Puerto Rico' -> 'Puerto-Rico', 'Private Sector' -> 'Private'
-    """
-    import difflib
-    try:
-        df = df.copy()
-        
-        for col, info in metadata_json['columns'].items():
-            if col not in df.columns or info['sdtype'] != 'categorical':
-                continue
-                
-            allowed_values = info['values']
-            # Create a lowercase map for exact case-insensitive matching first
-            lower_map = {str(v).lower(): v for v in allowed_values}
+        Reference Data:
+        {sample_csv}
+
+        Task: Generate {num_rows} NEW rows that statistically resemble this reference data.
+        - Maintain the same scale for numerical values (e.g. do not produce 9-digit numbers if the sample only has 5-digit numbers).
+        - Maintain the implied relationships between columns visible in the sample.
+        """
+
+        try:
+            response = ollama.generate(
+                model=model, 
+                system=system_prompt,
+                prompt=prompt, 
+                format=format,
+                options={
+                    # 'num_predict': row_tokens * (self.batch_size + 1),
+                    'temperature': temperature,
+                    'top_p': 0.9,
+                    'num_ctx': ctx,
+                }
+            )
             
-            def fix_value(val):
-                if pd.isna(val): return val
-                s_val = str(val).strip()
-                
-                # 1. Exact Match
-                if s_val in allowed_values:
-                    return s_val
-                    
-                # 2. Case-insensitive Match
-                if s_val.lower() in lower_map:
-                    return lower_map[s_val.lower()]
-                
-                # 3. Fuzzy Match (e.g. 'Puerto Rico' -> 'Puerto-Rico')
-                # get_close_matches returns a list, we take the top 1 if robust enough
-                matches = difflib.get_close_matches(s_val, [str(v) for v in allowed_values], n=1, cutoff=0.8)
-                if matches:
-                    return matches[0]
-                
-                return val # Return original (will be dropped by validator later)
+            return response['response']
 
-            df[col] = df[col].apply(fix_value)
-            
-        return df
-    except Exception as e:
-        print(f"error: {e} in categorical allignment")
-        return df
+        except Exception as e:
+            print(f"Mutation Error: {e}")
+            return pd.DataFrame(columns=columns)
 
 
-def validate_output(df: pd.DataFrame, metadata_json: dict) -> pd.DataFrame:
-    """
-    Strictly validates rows against metadata constraints.
-    Drops any row that contains an invalid categorical value or out-of-bounds number.
-    """
-    if df.empty:
-        return df
-
-    # We will build a boolean mask (True = Keep, False = Drop)
-    # Start with all True
-    keep_mask = pd.Series(True, index=df.index)
-    print("original length:", len(df))
-
-    for col, info in metadata_json['columns'].items():
-        if col not in df.columns:
-            continue
-            
-        # 1. Validate Categorical Columns
-        if info['sdtype'] == 'categorical' and 'values' in info:
-            allowed_values = set(info['values'])
-            
-            # Check if value is in allowed list
-            # We use map instead of isin to handle potential type mismatches (str vs int) better
-            is_valid = df[col].astype(str).isin([str(v) for v in allowed_values])
-            
-            # Debug: Print what we are dropping
-            invalid_count = (~is_valid).sum()
-            if invalid_count > 0:
-                print(f"   -> Dropping {invalid_count} rows due to invalid '{col}'")
-            
-            keep_mask = keep_mask & is_valid
-
-        # 2. Validate Numerical Columns (Basic sanity checks)
-        elif info['sdtype'] == 'numerical':
-            # Check if it can be numeric (not "ten" or "N/A")
-            is_numeric = pd.to_numeric(df[col], errors='coerce').notna()
-            
-            # Optional: Add specific bounds if you know them
-            # e.g., age must be > 0
-            # if col == 'age':
-            #     is_numeric = is_numeric & (pd.to_numeric(df[col], errors='coerce') > 0)
-                
-            keep_mask = keep_mask & is_numeric
-
-    # Apply the mask
-    clean_df = df[keep_mask].copy()
-    
-    # Fix Types: Enforce numerical types on numerical columns
-    # (LLMs often output strings "40" instead of int 40)
-    for col, info in metadata_json['columns'].items():
-        if col in clean_df.columns and info['sdtype'] == 'numerical':
-            clean_df[col] = pd.to_numeric(clean_df[col], errors='coerce')
-    
-    print("final length:", len(clean_df))
-    return clean_df
-
-
-def generate_synthetic_data_local(
-    original_df: pd.DataFrame, 
-    num_rows: int = BATCHSIZE,
-    model: str = "phi3"
-) -> pd.DataFrame:
-    
-    import ollama
-    # import torch
-    # import gc
-    # 1. PRE-FLIGHT: Clear VRAM so Ollama can fit
-    # if torch.cuda.is_available():
-    #     torch.cuda.empty_cache()
-    #     gc.collect()
-
-    columns = list(original_df.columns)
-    # 1. Get a Better Sample (Randomize it)
-    # Don't just take head(3). Take 3 random rows so the model sees variety.
-    sample_csv = original_df.sample(3).to_string(index=False)
-    print(sample_csv)
-    # Get strict data types to allow model to understand constraints
-    constraints = format_constraints()
-    prompt = f"""
-    You are a synthetic data generator.
-    Generate {num_rows} new rows of data that strictly follow the schema rules below.
-    
-    STRICT SCHEMA RULES (You MUST follow these):
-    {constraints}
-    
-    Reference Data (For context only):
-    {sample_csv}
-    
-    Output Requirements:
-    1. Output valid JSON only: {{ "rows": [...] }}
-    2. Do NOT invent new categories. Only use the "allowed values" listed above.
-    3. Vary the data. Do not just copy the Reference Data.
-    4. No NaNs or Nulls.
-    """
-
-    try:
-        response = ollama.generate(
-            model=model, 
-            prompt=prompt, 
-            format='json',
-            options={
-                'temperature': 0.6, # Lowered from 0.8 to reduce hallucinations
-                'top_p': 0.9,
-                'num_ctx': 4096
-            }
-        )
-        
-        print(response['response'])
-        return response['response']
-
-    except Exception as e:
-        print(f"Mutation Error: {e}")
-        return pd.DataFrame(columns=columns)
 
 
 if __name__ == "__main__":
@@ -706,6 +638,6 @@ if __name__ == "__main__":
         metadata = json.load(f)
 
     print("finished dataset loading")
-    # gase = GASE(original=original_data, models=(generate_synthetic_data_local), data=(syn_data1, syn_data2, syn_data3), metadata=metadata)
+    gase = GASE(original=original_data, models=("phi3",), data=(syn_data1, syn_data2, syn_data3), metadata=metadata)
     # gase.run()
-    print(generate_synthetic_data_local(original_df=original_data, num_rows=10, constraints=format_constraints(metadata)))
+    print(gase.generate_member_from_model(num_rows=10, model="phi3"))

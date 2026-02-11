@@ -302,8 +302,8 @@ class FidelityEvaluator:
             col_results = {}
             
             # Basic text statistics
-            original_lengths = self.original_data[col].str.len()
-            synthetic_lengths = self.synthetic_data[col].str.len()
+            original_lengths = self.original_data[col].astype(str).str.len()
+            synthetic_lengths = self.synthetic_data[col].astype(str).str.len()
             
             col_results['length_stats'] = {
                 'original_mean': original_lengths.mean(),
@@ -313,8 +313,8 @@ class FidelityEvaluator:
             }
             
             # Word count statistics
-            original_word_counts = self.original_data[col].str.split().str.len()
-            synthetic_word_counts = self.synthetic_data[col].str.split().str.len()
+            original_word_counts = self.original_data[col].astype(str).str.split().str.len()
+            synthetic_word_counts = self.synthetic_data[col].astype(str).str.split().str.len()
             
             col_results['word_count_stats'] = {
                 'original_mean': original_word_counts.mean(),
@@ -326,8 +326,8 @@ class FidelityEvaluator:
             # Keyword analysis using TF-IDF with GPU acceleration
             try:
                 vectorizer = TfidfVectorizer(max_features=20, stop_words='english')
-                original_tfidf = vectorizer.fit_transform(self.original_data[col].fillna(''))
-                synthetic_tfidf = vectorizer.transform(self.synthetic_data[col].fillna(''))
+                original_tfidf = vectorizer.fit_transform(self.original_data[col].astype(str).fillna(''))
+                synthetic_tfidf = vectorizer.transform(self.synthetic_data[col].astype(str).fillna(''))
                 
                 # Convert to GPU tensors if available for faster computation
                 if DEVICE == 'cuda':

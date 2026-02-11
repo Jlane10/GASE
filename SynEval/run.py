@@ -6,10 +6,10 @@ import json
 import numpy as np
 from pathlib import Path
 from typing import Dict, List
-from fidelity import FidelityEvaluator
-from utility import UtilityEvaluator
-from diversity import DiversityEvaluator
-from privacy import PrivacyEvaluator
+from .fidelity import FidelityEvaluator
+from .utility import UtilityEvaluator
+from .diversity import DiversityEvaluator
+from .privacy import PrivacyEvaluator
 import logging
 
 
