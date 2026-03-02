@@ -693,7 +693,7 @@ class PrivacyEvaluator:
             )
             try:
                 self.logger.info("Running linkability evaluation...")
-                linkability.evaluate(n_jobs=-2)
+                linkability.evaluate(n_jobs=1)
                 link_results = linkability.results()
                 self.logger.info(f"Linkability results - Attack rate: {link_results.attack_rate}")
                 risk = link_results.risk()
@@ -750,7 +750,7 @@ class PrivacyEvaluator:
                 
                 try:
                     self.logger.info(f"Running inference evaluation for {secret}...")
-                    inference.evaluate(n_jobs=-2)
+                    inference.evaluate(n_jobs=1)
                     inf_results = inference.results()
                     self.logger.info(f"Inference results for {secret} - Attack rate: {inf_results.attack_rate}")
                     risk = inf_results.risk()

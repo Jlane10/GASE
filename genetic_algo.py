@@ -27,6 +27,7 @@ import math
 import json
 import logging
 from formatting import recover_json, align_columns, align_categorical_vals, validate_output, format_constraints, get_ollama_schema
+from metadata_generator import generate_metadata
 
 METADATA = "../archive/metadata.json"
 CORES = max(cpu_count() - 12, 4)
@@ -38,6 +39,8 @@ MUTATIONSIZE = 50
 BATCHSIZE = 10
 MAXITERATIONS = STARTINGSIZE / 2
 BASETEMP = 0.6
+FIDELITYCAP = 20
+ALL = ["fidelity", "diversity", "utility", "privacy"]
 
 
 def ratio(val1, val2, smooth = 0) -> float:
@@ -105,7 +108,7 @@ initial_placeholder: will be going with truncation selection + uniform mating to
 # SynEval fitness: function for original data mapping -> multithreaded SynEval object calling per individual -> regularization of output -> storage of scores
 # crossover: function for handling combination based on scores (tournament, sus, or custom [handle overlap])
 
-def synEval_call(synthetic: pd.DataFrame, original: pd.DataFrame, metadata: dict) -> dict:
+def synEval_call(synthetic: pd.DataFrame, original: pd.DataFrame, metadata: dict, mode: list = ["fidelity", "utility", "diversity", "privacy"]) -> dict:
         """TODO
         """
         # NEED BOTH METADATA AND ORIGINAL DATA (currently class attributes)
@@ -114,8 +117,21 @@ def synEval_call(synthetic: pd.DataFrame, original: pd.DataFrame, metadata: dict
             metric = SynEval(synthetic, original, metadata)
             input_columns = metadata["utility"].get("input_columns", [])
             output_columns = metadata["utility"].get("output_columns", [])
+
+            dict = {"fidelity": {}, "utility": {}, "diversity": {}, "privacy": {}}
             with silence_all():
-                return {"fidelity": metric.evaluate_fidelity(), "utility": metric.evaluate_utility(input_columns, output_columns), "privacy": metric.evaluate_privacy()}
+                for m in mode:
+                    if m == "fidelity":
+                        dict[m] = metric.evaluate_fidelity()
+                    elif m == "utility":
+                        dict[m] = metric.evaluate_utility(input_columns, output_columns)
+                    elif m == "diversity":
+                        dict[m] = metric.evaluate_diversity()
+                    elif m == "privacy":
+                        dict[m] = metric.evaluate_privacy()
+                    else:
+                        print(f"invalid metric {m} passed in mode vector")
+                return dict
         
             # NEED TO DETERMINE ALGORITHM FOR COMBINING WEIGHTS (later on can perform advanced metric specifics)
             # Main idea is to implement diminishing returns where 0.8 is the inflection point? Want to penalize overspecialization
@@ -169,7 +185,8 @@ def is_thinking_model(model_name: str) -> bool:
 class GASE():
     # model: function
     original: pd.DataFrame
-    metadata: dict
+    metadata: dict = field(default_factory=dict)
+    mode: list = field(default_factory=lambda: ["fidelity"])
     models: Tuple[str, ...] = field(default_factory=tuple)
     functions: Tuple[Callable, ...] = field(default_factory=tuple)
     data: Tuple[pd.DataFrame, ...] = field(default_factory=tuple)
@@ -181,6 +198,10 @@ class GASE():
 
     def __post_init__(self):
         # ollama model stuff
+        if not self.metadata:
+            self.metadata = generate_metadata(self.original)
+        self.text_ratio = len(self.metadata.get("text_columns", [])) / len(self.metadata.get("columns", {}).keys())
+        self.text_weight = min(self.text_ratio * 0.7, 0.5)
         self.json_schema: dict = get_ollama_schema(self.metadata)
         self.constraints = format_constraints(self.metadata)
         initial = []
@@ -308,13 +329,36 @@ class GASE():
         return
     
     def run(self):
+        iterations = 0
+        score = self.parallel_fitness(max_pop=MAXPOP)
+        top_fidelity_index =np.argmax(score)
+        top_fidelity = score[top_fidelity_index]
+        
         for generation in range(self.max_generations):
-            self.crossover(CROSSOVER)
-            score = self.parallel_fitness(max_pop=MAXPOP) # returns scores to be used in logging
-            self.mutation()
+            self.crossover(max(CROSSOVER, len(self.population)//2))
+            _, score = self.parallel_fitness(max_pop=MAXPOP) # returns scores to be used in logging
+            # self.mutation()
 
+            max_score = np.max(score)
             print("Generation:", generation, "completed")
-            print("Average population fitness:", np.mean(score), "Top population fitness:", np.max(score))
+            print("Average population fitness:", np.mean(score), "Top population fitness:", max_score)
+
+            if "fidelity" in self.mode and (max_score > top_fidelity + 0.005 or iterations == FIDELITYCAP):
+                print("switching to utility validation")
+                top_fidelity_index = np.argmax(score)
+                top_fidelity = score[top_fidelity_index]
+                self.mode = ["utility"]
+                iterations = 0
+            elif "utility" in self.mode and iterations == 3:
+                print("switching to privacy validation")
+                self.mode = ["privacy"]
+                iterations = 0
+            elif "privacy" in self.mode and iterations == 3:
+                print("validation complete, moving back to fidelity")
+                self.mode = ["fidelity"]
+                iterations = 0
+            iterations += 1
+
 
         print("Final Generation completed, returning highest fitness synthetic data")
 
@@ -322,147 +366,162 @@ class GASE():
         best.to_csv("GASE_dataset3.csv", index=False)
         return best
     
-    def parallel_fitness(self, max_pop):
+    def parallel_fitness(self, max_pop=MAXPOP):
         """multiprocessing for SynEval, needs to pass population, original, and metadata to the call
         followed by culling of population based on scores
         """
-
-        from SynEval.privacy import SequentialTextEvaluator
-
-        if not hasattr(self, 'text_evaluator'):
-            print("Loading Sequential Models (Main Process)...")
-            self.text_evaluator = SequentialTextEvaluator(self.original, self.metadata)
 
         job_generator = Parallel(n_jobs=CORES, return_as="generator", backend="loky")(
             delayed(synEval_call)(
                 synthetic,
                 self.original,
-                self.metadata
+                self.metadata,
+                self.mode
             ) for synthetic in self.population
         )
 
         scoreDicts = [result for result in tqdm(job_generator, total=len(self.population), desc="Syneval Processes")]
 
-        print("Beginning Sequential step:")
-        for (results, synthetic) in tqdm(zip(scoreDicts, self.population), total=len(scoreDicts), desc="sequential step"):
-            output = self.text_evaluator.evaluate_synthetic(synthetic)
-            results.update(output)
+        if "privacy" in self.mode:
+            from SynEval.privacy import SequentialTextEvaluator
+
+            if not hasattr(self, 'text_evaluator'):
+                print("Loading Sequential Models (Main Process)...")
+                self.text_evaluator = SequentialTextEvaluator(self.original, self.metadata)
+            print("Beginning Sequential step:")
+            for (results, synthetic) in tqdm(zip(scoreDicts, self.population), total=len(scoreDicts), desc="sequential step"):
+                output = self.text_evaluator.evaluate_synthetic(synthetic)
+                results.update(output)
 
         score = np.array([self.synEval_score(scores) for scores in scoreDicts], dtype=float)
+
         cull_idx = np.argsort(-score)[:max_pop]
         if max_pop < len(self.population):
             self.population = self.population[cull_idx]
             score = score[cull_idx]
 
-        return score
+        return scoreDicts, score
     
     def synEval_score(self, scoreDict: dict):
         # should the text score to tabular score just be the actual column ratio? or value text more
         # start with ratio
 
         # Preliminary naive data conversions for proof-of-concept
+        count = 0
+        fidelity_final = 0
+        diversity_final = 0
+        utility_final = 0
+        privacy_final = 0
+        
+        if "fidelity" in self.mode:
+            count += 1
+            # fidelity
+            fidelity_diagnostic = scoreDict["fidelity"].get("diagnostic", {}).get("Overall", {}).get("score", 0)
+            fidelity_quality = scoreDict["fidelity"].get("quality", {}).get("Overall", {}).get("score", 0)
+            if fidelity_quality == None:
+                fidelity_quality = 0
+
+            # text metrics
+            fidelity_text = scoreDict["fidelity"].get("text", {})
+
+            fidelityText_len_mean = 0
+            fidelityText_len_std = 0
+            fidelityText_count_mean = 0
+            fidelityText_count_std = 0
+
+            fidelityText_sentiment_mean = 0
+            fidelityText_sentiment_std = 0
+            keys = fidelity_text.keys()
+
+            fidelity_text_mean = 0
+
+            if self.text_ratio:
+                for col in keys:
+                    dict = fidelity_text[col]
+                    fidelityText_len_mean += ratio(dict.get("length_stats", {}).get("original_mean", 0), dict.get("length_stats", {}).get("synthetic_mean", 0))
+                    fidelityText_len_std += ratio(dict.get("length_stats", {}).get("original_std", 0), dict.get("length_stats", {}).get("synthetic_std", 0))
+
+                    fidelityText_count_mean += ratio(dict.get("word_count_stats", {}).get("original_mean", 0), dict.get("word_count_stats", {}).get("synthetic_mean", 0))
+                    fidelityText_count_std += ratio(dict.get("word_count_stats", {}).get("original_std", 0), dict.get("word_count_stats", {}).get("synthetic_std", 0))
+
+                    fidelityText_sentiment_mean += ratio(dict.get("sentiment_analysis", {}).get("original_mean", 0) + 1, dict.get("sentiment_analysis", {}).get("synthetic_mean", 0) + 1)
+                    fidelityText_sentiment_std += ratio(dict.get("sentiment_analysis", {}).get("original_std", 0), dict.get("sentiment_analysis", {}).get("synthetic_std", 0))
                 
-        # fidelity
-        fidelity_diagnostic = scoreDict["fidelity"].get("diagnostic", {}).get("Overall", {}).get("score", 0)
-        fidelity_quality = scoreDict["fidelity"].get("quality", {}).get("Overall", {}).get("score", 0)
-        if math.isnan(fidelity_quality):
-            fidelity_quality = 0
+                fidelity_text_mean = (fidelityText_len_mean + fidelityText_len_std + fidelityText_count_mean + fidelityText_count_std + fidelityText_sentiment_mean + fidelityText_sentiment_std) / (6 * len(keys))
 
-        # text metrics
-        fidelity_text = scoreDict["fidelity"].get("text", {})
+            fidelity_final = self.text_weight * fidelity_text_mean + (1 - self.text_weight) * ((fidelity_diagnostic + fidelity_quality) / 2)
 
-        fidelityText_len_mean = 0
-        fidelityText_len_std = 0
-        fidelityText_count_mean = 0
-        fidelityText_count_std = 0
+        if "diversity" in self.mode:
+            count += 1
+            # diversity
+            tabular_diversity = scoreDict["diversity"].get("tabular_diversity", {})
+            diversity_coverage = np.array([tabular_diversity.get(key, 0) for key in tabular_diversity.get("coverage", {}).keys()]).mean()
+            diversity_syn_dupe_ratio = tabular_diversity.get("uniqueness", {}).get("synthetic_duplicate_ratio", 0)
+            diversity_orig_dupe_ratio = tabular_diversity.get("uniqueness", {}).get("original_duplicate_ratio", 0)
 
-        fidelityText_sentiment_mean = 0
-        fidelityText_sentiment_std = 0
-        keys = fidelity_text.keys()
+            jeffrey_prior = 0.5 / self.starting_size # jeffrey's smoothing ratio for 0 cases
+            num = min(diversity_syn_dupe_ratio, diversity_orig_dupe_ratio) + jeffrey_prior
+            denom = max(diversity_syn_dupe_ratio, diversity_orig_dupe_ratio) + jeffrey_prior
+            diversity_uniqueness = num / denom # score is based around distance from ratio match
 
-        text_ratio = len(keys) / len(self.metadata["columns"].keys())
+            diversity_entropy = tabular_diversity.get("entropy_metrics", {}).get("dataset_entropy", {}).get("entropy_ratio", 0)
+            if diversity_entropy > 1:
+                diversity_entropy = 1 / diversity_entropy
 
-        fidelity_text_mean = 0
-
-        if text_ratio:
-            for col in keys:
-                dict = fidelity_text[col]
-                fidelityText_len_mean += ratio(dict.get("length_stats", {}).get("original_mean", 0), dict.get("length_stats", {}).get("synthetic_mean", 0))
-                fidelityText_len_std += ratio(dict.get("length_stats", {}).get("original_std", 0), dict.get("length_stats", {}).get("synthetic_std", 0))
-
-                fidelityText_count_mean += ratio(dict.get("word_count_stats", {}).get("original_mean", 0), dict.get("word_count_stats", {}).get("synthetic_mean", 0))
-                fidelityText_count_std += ratio(dict.get("word_count_stats", {}).get("original_std", 0), dict.get("word_count_stats", {}).get("synthetic_std", 0))
-
-                fidelityText_sentiment_mean += ratio(dict.get("sentiment_analysis", {}).get("original_mean", 0) + 1, dict.get("sentiment_analysis", {}).get("synthetic_mean", 0) + 1)
-                fidelityText_sentiment_std += ratio(dict.get("sentiment_analysis", {}).get("original_std", 0), dict.get("sentiment_analysis", {}).get("synthetic_std", 0))
-            
-            fidelity_text_mean = (fidelityText_len_mean + fidelityText_len_std + fidelityText_count_mean + fidelityText_count_std + fidelityText_sentiment_mean + fidelityText_sentiment_std) / (6 * len(keys))
+            diversity_final = (diversity_coverage + diversity_uniqueness + diversity_entropy) / 3
         
-        text_weight = min(text_ratio * 0.7, 0.5)
+        if "utility" in self.mode:
+            count += 1
+            # utility
+            utility_real = scoreDict["utility"].get("real_data_model", {})
+            utility_syn = scoreDict["utility"].get("synthetic_data_model", {})
 
-        fidelity_final = text_weight * fidelity_text_mean + (1 - text_weight) * ((fidelity_diagnostic + fidelity_quality) / 2)
+            # SYNEVAL HAS NO REGRESSION UTILITY IMPLEMENTATION
+            # if scoreDict["utility"].get("task_type", "") == "classification" or scoreDict["utility"].get("task_type", "") == "text_classification":
+            utility_real_acc = utility_real.get("accuracy", 0)
+            utility_syn_acc = utility_syn.get("accuracy", 0)
+            utility_acc_ratio = min(utility_real_acc, utility_syn_acc) / max(utility_real_acc, utility_syn_acc)
 
-        # diversity
-        # tabular_diversity = results_dict["diversity"].get("tabular_diversity", {})
-        # diversity_coverage = np.array([tabular_diversity.get(key, 0) for key in tabular_diversity.get("coverage", {}).keys()]).mean()
-        # diversity_syn_dupe_ratio = tabular_diversity.get("uniqueness", {}).get("synthetic_duplicate_ratio", 0)
-        # diversity_orig_dupe_ratio = tabular_diversity.get("uniqueness", {}).get("original_duplicate_ratio", 0)
+            # using macro avg for now, but should compare results with micro
+            utility_real_f1 = utility_real.get("macro avg", {}).get("f1-score", 0)
+            utility_syn_f1 = utility_syn.get("macro avg", {}).get("f1-score", 0)
+            utility_f1_ratio = min(utility_real_f1, utility_syn_f1) / max(utility_real_f1, utility_syn_f1)
 
-        # jeffrey_prior = 0.5 / len(synthetic) # jeffrey's smoothing ratio for 0 cases
-        # num = min(diversity_syn_dupe_ratio, diversity_orig_dupe_ratio) + jeffrey_prior
-        # denom = max(diversity_syn_dupe_ratio, diversity_orig_dupe_ratio) + jeffrey_prior
-        # diversity_uniqueness = num / denom # score is based around distance from ratio match
-
-        # diversity_entropy = tabular_diversity.get("entropy_metrics", {}).get("dataset_entropy", {}).get("entropy_ratio", 0)
-        # if diversity_entropy > 1:
-        #     diversity_entropy = 1 / diversity_entropy
-
-        # diversity_final = (diversity_coverage + diversity_uniqueness + diversity_entropy) / 3
-        
-        # utility
-        utility_real = scoreDict["utility"].get("real_data_model", {})
-        utility_syn = scoreDict["utility"].get("synthetic_data_model", {})
-
-        # SYNEVAL HAS NO REGRESSION UTILITY IMPLEMENTATION
-        # if scoreDict["utility"].get("task_type", "") == "classification" or scoreDict["utility"].get("task_type", "") == "text_classification":
-        utility_real_acc = utility_real.get("accuracy", 0)
-        utility_syn_acc = utility_syn.get("accuracy", 0)
-        utility_acc_ratio = min(utility_real_acc, utility_syn_acc) / max(utility_real_acc, utility_syn_acc)
-
-        # using macro avg for now, but should compare results with micro
-        utility_real_f1 = utility_real.get("macro avg", {}).get("f1-score", 0)
-        utility_syn_f1 = utility_syn.get("macro avg", {}).get("f1-score", 0)
-        utility_f1_ratio = min(utility_real_f1, utility_syn_f1) / max(utility_real_f1, utility_syn_f1)
-
-        utility_final = utility_f1_ratio
+            utility_final = utility_f1_ratio
 
 
-        # privacy
-        privacy = scoreDict.get("privacy", {})
-        privacy_matches = privacy.get("exact_matches", {}).get("exact_matches_percentage", 100) / 100
-        privacy_mia_auc = privacy.get("membership_inference", {}).get("mia_auc_score", 1)
-        # privacy_anon_risk = privacy.get("anonymeter", {}).get("overall_risk", {}).get("risk_score", 1)
-        privacy_anon_inf = 0
-        for col in privacy.get("anonymeter", {}).get("inference", []):
-            privacy_anon_inf += col.get("risk", 1)
-        privacy_anon_inf /= len(self.metadata["columns"])
+        if "privacy" in self.mode:
+            count += 1
+            # privacy
+            privacy = scoreDict.get("privacy", {})
+            privacy_matches = privacy.get("exact_matches", {}).get("exact_match_percentage", 100) / 100
+            privacy_mia_auc = privacy.get("membership_inference", {}).get("mia_auc_score", 1)
+            # privacy_anon_risk = privacy.get("anonymeter", {}).get("overall_risk", {}).get("risk_score", 1)
+            privacy_anon_inf = 0
+            for col in privacy.get("anonymeter", {}).get("inference", []):
+                privacy_anon_inf += col.get("risk", 1)
+            privacy_anon_inf /= len(self.metadata["columns"])
+            print("privacy_anon_inf:", privacy_anon_inf)
+            print(privacy_matches)
+            print(privacy_mia_auc)
+            print("text_ratio:", self.text_ratio)
 
 
-        # privacy text
-        privacy_text_mean = 0
-        if text_ratio:
-            privacy_NER = privacy.get("named_entities", {}).get("overlap", {}).get("overlap_percentage", 100) / 100
-            privacy_nom = privacy.get("nominal_mentions", {}).get("overlap", {}).get("overlap_percentage", 100) / 100
-            privacy_style_orig = privacy.get("stylistic_outliers", {}).get("original", {}).get("outlier_percentage", 0)
-            privacy_style_syn = privacy.get("stylistic_outliers", {}).get("synthetic", {}).get("outlier_percentage", 100)
-            privacy_style = ratio(privacy_style_orig, privacy_style_syn)
+            # privacy text
+            privacy_text_mean = 0
+            if self.text_ratio:
+                privacy_NER = privacy.get("named_entities", {}).get("overlap", {}).get("overlap_percentage", 100) / 100
+                privacy_nom = privacy.get("nominal_mentions", {}).get("overlap", {}).get("overlap_percentage", 100) / 100
+                privacy_style_orig = privacy.get("stylistic_outliers", {}).get("original", {}).get("outlier_percentage", 0)
+                privacy_style_syn = privacy.get("stylistic_outliers", {}).get("synthetic", {}).get("outlier_percentage", 100)
+                privacy_style = ratio(privacy_style_orig, privacy_style_syn)
 
-            privacy_text_mean = (privacy_NER + privacy_nom + privacy_style) / 3
+                privacy_text_mean = (privacy_NER + privacy_nom + privacy_style) / 3
 
-        privacy_final = text_weight * privacy_text_mean + (1 - text_weight) * (1 - privacy_matches) * (((1 - privacy_mia_auc) + (1 - privacy_anon_inf)) / 2)
+            privacy_final = self.text_weight * privacy_text_mean + (1 - self.text_weight) * (1 - privacy_matches) * (((1 - privacy_mia_auc) + (1 - privacy_anon_inf)) / 2)
 
 
-        return (fidelity_final + utility_final + privacy_final) / 3
+        return (fidelity_final + diversity_final + utility_final + privacy_final) / count
 
     
     def crossover(self, cross_amount=10):
@@ -535,27 +594,30 @@ class GASE():
         then randomly replace rows
         """
 
-        if np.random.rand() < 0.2:
+        if np.random.rand() < 0.1:
             print("triggering mutation event:")
             # 1. PRE-FLIGHT: Clear VRAM so Ollama can fit
-            import torch
-            import gc
-            if hasattr(self, 'text_evaluator'):
-                del self.text_evaluator
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-                gc.collect()
-            random_model = self.models[np.random.randint(0, len(self.models))]
-            format = self.json_schema
-            if is_thinking_model(random_model):
-                format = None
-            new_rows: pd.DataFrame = self.generate_member_from_model(random_model, format=format, rows=MUTATIONSIZE, temperature=0.9)
-            indices = np.random.randint(0, len(self.population), size=len(new_rows))
-            for i in range(len(new_rows)):
-                target_df = self.population[indices[i]]
-                row_idx = np.random.randint(0, len(target_df))
-                target_df.iloc[row_idx] = new_rows.iloc[i]
+            try:
+                import torch
+                import gc
+                if hasattr(self, 'text_evaluator'):
+                    del self.text_evaluator
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.ipc_collect()
+                    gc.collect()
+                random_model = self.models[np.random.randint(0, len(self.models))]
+                format = self.json_schema
+                if is_thinking_model(random_model):
+                    format = None
+                new_rows: pd.DataFrame = self.generate_member_from_model(random_model, format=format, rows=MUTATIONSIZE, temperature=0.9)
+                indices = np.random.randint(0, len(self.population), size=len(new_rows))
+                for i in range(len(new_rows)):
+                    target_df = self.population[indices[i]]
+                    row_idx = np.random.randint(0, len(target_df))
+                    target_df.iloc[row_idx] = new_rows.iloc[i]
+            except Exception as e:
+                print(f"mutation error {e}, skipping mutation")
     
     def generate_synthetic_data_local(
         self, 
@@ -622,8 +684,7 @@ class GASE():
             return response['response']
 
         except Exception as e:
-            print(f"Mutation Error: {e}")
-            return pd.DataFrame(columns=columns)
+            print(f"Generation Error: {e}")
 
 
 
